@@ -19,6 +19,21 @@ Partial Public Class ErmisMonitorForm
     Private _lastAckedSequence As UInteger
     Private _lastKnownFifo As UShort = CatchUpFifoThreshold
 
+    Private _ermisRecorder As ErmisFileRecorder
+    Private _missionControl As MissionControlClient
+
+    ' Spectrogram is read by the SAME PollLoopAsync that reads telemetry.
+    ' This prevents two Modbus transactions from competing for the same serial link.
+    Private _spectrogramRequested As Boolean = False
+    Private _lastSpectrumFrame As UInteger = 0UI
+    Private _spectrumRxCounter As UInteger = 0UI
+
+    ' Spectrum is low-priority traffic. Telemetry keeps the old link behavior.
+    Private Const SpectrumReadIntervalMs As Integer = 700
+    Private _lastSpectrumReadTime As DateTime = DateTime.MinValue
+
+    Private _closingAfterDisconnect As Boolean = False
+
     Private ReadOnly _rateTimer As Stopwatch = Stopwatch.StartNew()
     Private _rateBytes As Long
     Private _receiveKbps As Double
@@ -30,12 +45,39 @@ Partial Public Class ErmisMonitorForm
         sender As Object,
         e As EventArgs) Handles MyBase.Load
 
-
-
         RefreshPorts()
         AppendConsole("ERMIS II Compact LoRa monitor έτοιμο.")
 
+        Try
+            Dim logDirectory As String =
+                System.IO.Path.Combine(
+                    Application.StartupPath,
+                    "ERMIS_Data")
 
+            System.IO.Directory.CreateDirectory(logDirectory)
+
+            Dim fileName As String =
+                "Flight_" &
+                DateTime.Now.ToString("yyyy-MM-dd") &
+                ".ERMIS"
+
+            Dim filePath As String =
+                System.IO.Path.Combine(
+                    logDirectory,
+                    fileName)
+
+            _ermisRecorder =
+                New ErmisFileRecorder(filePath)
+
+            AppendConsole(
+                "ERMIS recording: " &
+                fileName)
+
+        Catch ex As Exception
+            AppendConsole(
+                "ERMIS recorder error: " &
+                ex.Message)
+        End Try
 
     End Sub
 
@@ -78,6 +120,16 @@ Partial Public Class ErmisMonitorForm
                 Decimal.ToByte(slaveBox.Value))
 
             _modbus.Open()
+
+            _missionControl =
+                New MissionControlClient(_modbus)
+
+            _spectrogramRequested = False
+            _lastSpectrumFrame = 0UI
+            _spectrumRxCounter = 0UI
+            _lastSpectrumReadTime = DateTime.MinValue
+            liveSpectrogram.ClearSpectrogram()
+            spectrumStatusLabel.Text = "SPECTRUM STOPPED"
 
             _cancel = New CancellationTokenSource()
 
@@ -139,13 +191,58 @@ Partial Public Class ErmisMonitorForm
                 End If
 
                 Dim batch As TelemetryBatchResponse =
+                    Nothing
+
+                Dim telemetryError As String =
+                    ""
+
+                Dim telemetryOk As Boolean =
                     Await Task.Run(
-                        Function()
-                            Return active.ReadTelemetryBatch(
+                        Function() As Boolean
+
+                            Return active.TryReadTelemetryBatch(
                                 CByte(requestedRecords),
-                                token)
+                                token,
+                                batch,
+                                telemetryError)
+
                         End Function,
                         token)
+
+
+                If Not telemetryOk OrElse
+                   batch Is Nothing Then
+
+                    failedCycles += 1
+
+                    statusLabel.Text =
+                        "LINK RECOVERY | " &
+                        active.GetLinkStatusText()
+
+                    If Not String.IsNullOrWhiteSpace(
+                        telemetryError
+                    ) Then
+
+                        AppendConsole(
+                            "TELEMETRY MISSED: " &
+                            telemetryError
+                        )
+
+                    End If
+
+                    ' Do not terminate the polling loop.
+                    ' The master has already reduced the adaptive batch.
+                    Await Task.Delay(
+                        Math.Min(
+                            1000,
+                            150 + failedCycles * 100
+                        ),
+                        token
+                    )
+
+                    Continue While
+
+                End If
 
                 Dim lastSequence As UInteger = 0UI
 
@@ -173,18 +270,141 @@ Partial Public Class ErmisMonitorForm
                     Dim low As UShort =
                         CUShort(lastSequence And &HFFFFUI)
 
-                    Await Task.Run(
-                        Sub()
-                            active.WriteMultipleRegisters(
-                                AckSequenceRegister,
-                                New UShort() {high, low},
-                                token)
-                        End Sub,
-                        token)
+                    Dim ackError As String =
+                        ""
 
-                    _lastAckedSequence = lastSequence
+                    Dim ackOk As Boolean =
+                        Await Task.Run(
+                            Function() As Boolean
+
+                                Return active.TryWriteMultipleRegisters(
+                                    AckSequenceRegister,
+                                    New UShort() {high, low},
+                                    token,
+                                    ackError)
+
+                            End Function,
+                            token)
+
+
+                    If ackOk Then
+
+                        _lastAckedSequence =
+                            lastSequence
+
+                    Else
+
+                        ' Do not crash and do not advance the local ACK.
+                        ' The same sequence can be acknowledged again on
+                        ' the next successful cycle.
+                        AppendConsole(
+                            "ACK MISSED - retry next cycle: " &
+                            ackError
+                        )
+
+                    End If
 
                 End If
+
+
+                ' ============================================================
+                ' LIVE SPECTROGRAM
+                '
+                ' IMPORTANT:
+                ' Spectrum uses the SAME polling loop and the SAME
+                ' RobustModbusRtuMaster as telemetry. There is no second
+                ' background Modbus reader.
+                ' ============================================================
+
+                ' LOW PRIORITY SPECTRUM:
+                ' do not compete with telemetry while FIFO has records.
+                If _spectrogramRequested AndAlso
+                   _missionControl IsNot Nothing AndAlso
+                   _lastKnownFifo = 0US AndAlso
+                   (
+                       DateTime.UtcNow -
+                       _lastSpectrumReadTime
+                   ).TotalMilliseconds >= SpectrumReadIntervalMs Then
+
+                    _lastSpectrumReadTime =
+                        DateTime.UtcNow
+
+                    Try
+
+                        Dim spectrum As SpectrumFrame =
+                            Await Task.Run(
+                                Function() As SpectrumFrame
+                                    Return _missionControl.ReadSpectrum(token)
+                                End Function,
+                                token)
+
+                        If spectrum.FrameNumber <> 0UI AndAlso
+                           spectrum.FrameNumber <> _lastSpectrumFrame Then
+
+                            _lastSpectrumFrame =
+                                spectrum.FrameNumber
+
+                            _spectrumRxCounter += 1UI
+
+                            liveSpectrogram.AddFrame(
+                                spectrum)
+
+                            Dim binCount As Integer =
+                                If(
+                                    spectrum.Bins Is Nothing,
+                                    0,
+                                    spectrum.Bins.Length)
+
+                            spectrumStatusLabel.Text =
+                                "FRAME " &
+                                spectrum.FrameNumber.ToString() &
+                                " | BINS " &
+                                binCount.ToString() &
+                                " | PEAK " &
+                                spectrum.PeakFrequencyHz.ToString("F1") &
+                                " Hz"
+
+                            ' Log periodically, not every frame, so the
+                            ' console is not flooded at ~6 fps.
+                            If (_spectrumRxCounter Mod 10UI) = 0UI Then
+
+                                AppendConsole(
+                                    "SPECTRUM RX: Frame=" &
+                                    spectrum.FrameNumber.ToString() &
+                                    " Bins=" &
+                                    binCount.ToString() &
+                                    " Peak=" &
+                                    spectrum.PeakFrequencyHz.ToString("F1") &
+                                    " Hz")
+
+                            End If
+
+                            If binCount = 0 Then
+
+                                AppendConsole(
+                                    "SPECTRUM WARNING: Frame received but BinCount=0.")
+
+                            End If
+
+                        End If
+
+                    Catch ex As OperationCanceledException
+
+                        Return
+
+                    Catch ex As Exception
+
+                        spectrumStatusLabel.Text =
+                            "SPECTRUM ERROR"
+
+                        AppendConsole(
+                            "SPECTRUM READ ERROR: " &
+                            ex.Message)
+
+                    End Try
+
+                End If
+
 
                 Dim estimatedRemaining As Integer =
                     Math.Max(
@@ -261,24 +481,12 @@ Partial Public Class ErmisMonitorForm
             End If
 
             Try
-                Dim delayMs As Integer
 
-                If success Then
-
-                    If _lastKnownFifo >= CatchUpFifoThreshold Then
-                        delayMs = 5
-                    Else
-                        delayMs = 150
-                    End If
-
-                Else
-
-                    ' Fast recovery, but do not flood the LoRa link.
-                    delayMs = Math.Min(1000, 150 + failedCycles * 100)
-
-                End If
-
-                Await Task.Delay(delayMs, token)
+                ' The RobustModbusRtuMaster owns the complete transaction timing.
+                Await Task.Delay(
+                    10,
+                    token
+                )
 
             Catch ex As OperationCanceledException
 
@@ -291,6 +499,21 @@ Partial Public Class ErmisMonitorForm
     End Function
 
     Private Sub ShowRecord(r As TelemetryRecord)
+
+        If _ermisRecorder IsNot Nothing Then
+            Try
+                _ermisRecorder.AddRecord(r)
+
+                If _ermisRecorder.RecordCount Mod 20 = 0 Then
+                    _ermisRecorder.Save()
+                End If
+
+            Catch ex As Exception
+                AppendConsole(
+                    "ERMIS SAVE ERROR: " &
+                    ex.Message)
+            End Try
+        End If
 
         UpdateDashboard(r)
 
@@ -516,11 +739,18 @@ Partial Public Class ErmisMonitorForm
             source.Dispose()
         End If
 
+        _spectrogramRequested = False
+        _lastSpectrumFrame = 0UI
+
         If _modbus IsNot Nothing Then
             _modbus.Dispose()
         End If
 
         _modbus = Nothing
+        _missionControl = Nothing
+
+        spectrumStatusLabel.Text =
+            "SPECTRUM STOPPED"
 
         SetConnected(False)
         AppendConsole("Αποσυνδέθηκε.")
@@ -531,15 +761,48 @@ Partial Public Class ErmisMonitorForm
         sender As Object,
         e As FormClosingEventArgs) Handles MyBase.FormClosing
 
-        If _modbus IsNot Nothing Then
+        ' First closing pass: stop communication asynchronously,
+        ' then call Close() again.
+        If Not _closingAfterDisconnect AndAlso
+           _modbus IsNot Nothing Then
 
             e.Cancel = True
+
             Await DisconnectAsync()
+
+            _closingAfterDisconnect = True
+
             Close()
+
+            Return
+
+        End If
+
+
+        ' Final save of the ERMIS flight file.
+        If _ermisRecorder IsNot Nothing Then
+
+            Try
+
+                _ermisRecorder.Save()
+                _ermisRecorder.Dispose()
+
+            Catch ex As Exception
+
+                AppendConsole(
+                    "ERMIS FINAL SAVE ERROR: " &
+                    ex.Message)
+
+            Finally
+
+                _ermisRecorder = Nothing
+
+            End Try
 
         End If
 
     End Sub
+
 
     Private Sub SetConnected(value As Boolean)
 
@@ -655,4 +918,186 @@ Partial Public Class ErmisMonitorForm
     Private Sub _statusTool_Load(sender As Object, e As EventArgs) Handles _statusTool.Load
 
     End Sub
+
+    Private Async Sub startMeasurementButton_Click(
+        sender As Object,
+        e As EventArgs) Handles startMeasurementButton.Click
+
+        Await SendMissionCommandAsync(
+            MissionCommand.StartMeasurement)
+
+    End Sub
+
+
+    Private Async Sub stopMeasurementButton_Click(
+        sender As Object,
+        e As EventArgs) Handles stopMeasurementButton.Click
+
+        Await SendMissionCommandAsync(
+            MissionCommand.StopMeasurement)
+
+    End Sub
+
+
+    Private Async Sub singleMeasurementButton_Click(
+        sender As Object,
+        e As EventArgs) Handles singleMeasurementButton.Click
+
+        Await SendMissionCommandAsync(
+            MissionCommand.SingleMeasurement)
+
+    End Sub
+
+
+    Private Async Sub clearBufferButton_Click(
+        sender As Object,
+        e As EventArgs) Handles clearBufferButton.Click
+
+        Await SendMissionCommandAsync(
+            MissionCommand.ClearBuffer)
+
+    End Sub
+
+
+    Private Async Sub startSpectrumButton_Click(
+        sender As Object,
+        e As EventArgs) Handles startSpectrumButton.Click
+
+        Dim sent As Boolean =
+            Await SendMissionCommandAsync(
+                MissionCommand.StartSpectrogram)
+
+        If sent Then
+
+            _spectrogramRequested = True
+            _lastSpectrumFrame = 0UI
+            _spectrumRxCounter = 0UI
+            _lastSpectrumReadTime = DateTime.MinValue
+
+            spectrumStatusLabel.Text =
+                "WAITING FOR SPECTRUM..."
+
+            AppendConsole(
+                "SPECTROGRAM: polling enabled.")
+
+        End If
+
+    End Sub
+
+
+    Private Async Sub stopSpectrumButton_Click(
+        sender As Object,
+        e As EventArgs) Handles stopSpectrumButton.Click
+
+        ' Stop local reads first. The STOP command itself is still
+        ' serialized by RobustModbusRtuMaster.SyncLock.
+        _spectrogramRequested = False
+
+        Dim sent As Boolean =
+            Await SendMissionCommandAsync(
+                MissionCommand.StopSpectrogram)
+
+        spectrumStatusLabel.Text =
+            "SPECTRUM STOPPED"
+
+        If sent Then
+
+            AppendConsole(
+                "SPECTROGRAM: stopped.")
+
+        End If
+
+    End Sub
+
+
+    Private Async Sub clearSpectrumButton_Click(
+        sender As Object,
+        e As EventArgs) Handles clearSpectrumButton.Click
+
+        Await SendMissionCommandAsync(
+            MissionCommand.ClearSpectrogram)
+
+        liveSpectrogram.ClearSpectrogram()
+
+        _lastSpectrumFrame = 0UI
+        _spectrumRxCounter = 0UI
+
+        spectrumStatusLabel.Text =
+            If(
+                _spectrogramRequested,
+                "WAITING FOR SPECTRUM...",
+                "SPECTRUM STOPPED")
+
+    End Sub
+
+
+    Private Async Sub resetAcquisitionButton_Click(
+        sender As Object,
+        e As EventArgs) Handles resetAcquisitionButton.Click
+
+        _spectrogramRequested = False
+
+        Await SendMissionCommandAsync(
+            MissionCommand.ResetAcquisition)
+
+        liveSpectrogram.ClearSpectrogram()
+
+        _lastSpectrumFrame = 0UI
+        _spectrumRxCounter = 0UI
+
+        spectrumStatusLabel.Text =
+            "SPECTRUM STOPPED"
+
+    End Sub
+
+
+    Private Async Function SendMissionCommandAsync(
+        command As MissionCommand) As Task(Of Boolean)
+
+        If _missionControl Is Nothing Then
+
+            AppendConsole(
+                "MISSION: No SCADA connection.")
+
+            Return False
+
+        End If
+
+
+        Try
+
+            Dim commandId As UShort =
+                Await Task.Run(
+                    Function() As UShort
+
+                        Return _missionControl.SendCommand(
+                            command)
+
+                    End Function)
+
+
+            AppendConsole(
+                "MISSION COMMAND: " &
+                command.ToString() &
+                " | ID " &
+                commandId.ToString())
+
+
+            Return True
+
+
+        Catch ex As Exception
+
+            AppendConsole(
+                "MISSION COMMAND ERROR: " &
+                ex.Message)
+
+
+            Return False
+
+        End Try
+
+    End Function
+
+
 End Class
