@@ -12,6 +12,8 @@ Friend Enum MissionCommand As UShort
     StopSpectrogram = 6
     ClearSpectrogram = 7
     ResetAcquisition = 8
+    StartAudioLiveStreaming = 9
+    StopAudioLiveStreaming = 10
 End Enum
 
 Friend Module MissionRegisters
@@ -25,6 +27,7 @@ Friend Module MissionRegisters
     Public Const SpectrogramState As UShort = 106US
     Public Const CommandResult As UShort = 107US
     Public Const LastCommandId As UShort = 108US
+    Public Const LiveCounter As UShort = 109US
 
     Public Const SpectrumFrameHi As UShort = 120US
     Public Const SpectrumFrameLo As UShort = 121US

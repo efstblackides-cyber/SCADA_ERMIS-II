@@ -49,6 +49,15 @@ Public NotInheritable Class TelemetryRecord
     Public Property GpsAltitudeM As Single
     Public Property GpsSatellites As UShort
 
+    Public Property AccelXG As Single
+    Public Property AccelYG As Single
+    Public Property AccelZG As Single
+    Public Property AccelTotalG As Single
+    Public Property HasAccel As Boolean
+
+    Public Property AcousticLevelDbfs As Single
+    Public Property HasAcoustic As Boolean
+
 End Class
 
 Public NotInheritable Class TelemetryBatchResponse

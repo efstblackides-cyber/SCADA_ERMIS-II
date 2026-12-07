@@ -21,12 +21,14 @@ Friend NotInheritable Class RobustModbusRtuMaster
     Private Const ProtocolVersionV1 As Byte = 1
     Private Const ProtocolVersionV2 As Byte = 2
     Private Const MaxBatchRecords As Integer = 10
+    Private Const AckSequenceRegister As UShort = 36US
 
-    Private Const MaxAttempts As Integer = 3
+    Private Const MaxAttempts As Integer = 1
 
     Private ReadOnly _port As SerialPort
     Private ReadOnly _slaveId As Byte
     Private ReadOnly _sync As New Object()
+    Private ReadOnly _traceSync As New Object()
 
     Private _successStreak As Integer
     Private _failureStreak As Integer
@@ -35,7 +37,11 @@ Friend NotInheritable Class RobustModbusRtuMaster
     Private _successfulTransactions As Long
     Private _failedTransactions As Long
     Private _retryCount As Long
-    Private _adaptiveBatch As Integer = 5
+    Private _adaptiveBatch As Integer = 1
+    Private _linkQualityPercent As Integer = 0
+    Private _lastSuccessfulResponseUtc As DateTime = DateTime.MinValue
+    Private _traceWriter As StreamWriter
+    Private _traceUntilUtc As DateTime = DateTime.MinValue
 
     ' ============================================================
     ' DYNAMIC LINK SYNCHRONIZATION
@@ -53,6 +59,9 @@ Friend NotInheritable Class RobustModbusRtuMaster
     Private _transactionIntervalMs As Integer =
         2000
 
+    Private _lastRequestStartedUtc As DateTime =
+        DateTime.MinValue
+
     Private _lastTransactionFinishedUtc As DateTime =
         DateTime.MinValue
 
@@ -63,9 +72,10 @@ Friend NotInheritable Class RobustModbusRtuMaster
         0
 
     Private Const ConnectIntervalMs As Integer = 2000
-    Private Const MinimumConnectedIntervalMs As Integer = 200
+    Private Const MinimumConnectedIntervalMs As Integer = 650
     Private Const MaximumConnectedIntervalMs As Integer = 2000
     Private Const AdaptationDeadbandPercent As Double = 0.2R
+    Private Const MinimumLoRaIdleMs As Integer = 350
 
 
     Public Sub New(portName As String, baud As Integer, slaveId As Byte)
@@ -106,31 +116,71 @@ Friend NotInheritable Class RobustModbusRtuMaster
         cancellationToken As CancellationToken
     )
 
-        If _lastTransactionFinishedUtc =
+        If _lastRequestStartedUtc =
            DateTime.MinValue Then
             Return
         End If
 
-        Dim elapsedMs As Double =
+        Dim elapsedFromStartMs As Double =
             (
                 DateTime.UtcNow -
-                _lastTransactionFinishedUtc
+                _lastRequestStartedUtc
             ).TotalMilliseconds
 
-        Dim remainingMs As Integer =
+        Dim remainingFromStartMs As Integer =
             CInt(
                 Math.Ceiling(
                     _transactionIntervalMs -
-                    elapsedMs
+                    elapsedFromStartMs
                 )
             )
 
+        Dim remainingFromFinishMs As Integer = 0
+
+        If _lastTransactionFinishedUtc <>
+           DateTime.MinValue Then
+
+            Dim elapsedFromFinishMs As Double =
+                (
+                    DateTime.UtcNow -
+                    _lastTransactionFinishedUtc
+                ).TotalMilliseconds
+
+            remainingFromFinishMs =
+                CInt(
+                    Math.Ceiling(
+                        MinimumLoRaIdleMs -
+                        elapsedFromFinishMs
+                    )
+                )
+
+        End If
+
+        Dim remainingMs As Integer =
+            Math.Max(
+                remainingFromStartMs,
+                remainingFromFinishMs
+            )
+
         If remainingMs > 0 Then
+            TraceMessage(
+                "SLOT WAIT " &
+                remainingMs.ToString() &
+                "ms")
+
             WaitWithCancellation(
                 remainingMs,
                 cancellationToken
             )
         End If
+
+    End Sub
+
+
+    Private Sub MarkRequestStarted()
+
+        _lastRequestStartedUtc =
+            DateTime.UtcNow
 
     End Sub
 
@@ -267,6 +317,8 @@ Friend NotInheritable Class RobustModbusRtuMaster
             _transactionIntervalMs =
                 ConnectIntervalMs
 
+            _adaptiveBatch = 1
+
         End If
 
     End Sub
@@ -288,11 +340,19 @@ Friend NotInheritable Class RobustModbusRtuMaster
             _transactionIntervalMs =
                 ConnectIntervalMs
 
+            _lastRequestStartedUtc =
+                DateTime.MinValue
+
             _lastTransactionFinishedUtc =
                 DateTime.MinValue
 
             _goodSyncCycles = 0
             _badSyncCycles = 0
+            _successStreak = 0
+            _failureStreak = 0
+            _adaptiveBatch = 1
+            _linkQualityPercent = 0
+            _lastSuccessfulResponseUtc = DateTime.MinValue
 
             Thread.Sleep(300)
             DrainInput(100)
@@ -337,18 +397,83 @@ Friend NotInheritable Class RobustModbusRtuMaster
         End Get
     End Property
 
+    Public ReadOnly Property LinkQualityPercent As Integer
+        Get
+            SyncLock _sync
+                Return _linkQualityPercent
+            End SyncLock
+        End Get
+    End Property
+
+    Public ReadOnly Property LastSuccessfulResponseUtc As DateTime
+        Get
+            SyncLock _sync
+                Return _lastSuccessfulResponseUtc
+            End SyncLock
+        End Get
+    End Property
+
+    Public Sub StartTrace(
+        filePath As String,
+        duration As TimeSpan)
+
+        If String.IsNullOrWhiteSpace(filePath) Then
+            Throw New ArgumentException(
+                "Trace file path is empty.",
+                NameOf(filePath))
+        End If
+
+        Dim traceDirectory As String =
+            Path.GetDirectoryName(filePath)
+
+        If Not String.IsNullOrWhiteSpace(traceDirectory) Then
+            Directory.CreateDirectory(traceDirectory)
+        End If
+
+        SyncLock _traceSync
+            StopTraceUnsafe()
+
+            _traceWriter =
+                New StreamWriter(
+                    filePath,
+                    append:=False)
+
+            _traceWriter.AutoFlush = True
+            _traceUntilUtc = DateTime.UtcNow.Add(duration)
+
+            TraceLineUnsafe(
+                "TRACE START " &
+                DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") &
+                " | Port=" &
+                _port.PortName &
+                " | Baud=" &
+                _port.BaudRate.ToString() &
+                " | Slave=" &
+                _slaveId.ToString() &
+                " | Duration=" &
+                CInt(duration.TotalSeconds).ToString() &
+                "s")
+        End SyncLock
+
+    End Sub
+
+    Public Sub StopTrace()
+
+        SyncLock _traceSync
+            StopTraceUnsafe()
+        End SyncLock
+
+    End Sub
+
     Public Function GetLinkStatusText() As String
 
         SyncLock _sync
 
-            Dim stateText As String =
-                _connectionState.ToString().ToUpperInvariant()
-
-            Return stateText &
-                   " | Delay=" &
+            Return "V2 " &
+                   _connectionState.ToString().ToUpperInvariant() &
+                   " | Period=" &
                    _transactionIntervalMs.ToString() &
                    "ms" &
-                   " | Window=±20%" &
                    " | Batch=" &
                    _adaptiveBatch.ToString() &
                    " | RTT=" &
@@ -357,11 +482,13 @@ Friend NotInheritable Class RobustModbusRtuMaster
                    " | Avg=" &
                    _averageRttMs.ToString("F0") &
                    "ms" &
+                   " | Signal=" &
+                   _linkQualityPercent.ToString() &
+                   "%" &
+                   " | Window=±20%" &
                    " | Success=" &
                    SuccessRatePercent.ToString("F1") &
-                   "%" &
-                   " | Retries=" &
-                   _retryCount.ToString()
+                   "%"
 
         End SyncLock
 
@@ -431,7 +558,7 @@ Friend NotInheritable Class RobustModbusRtuMaster
 
                 Try
 
-                    If attempt = 1 Then
+                    If _connectionState <> LinkConnectionState.Connected Then
                         DrainInput(20)
                     End If
 
@@ -443,6 +570,12 @@ Friend NotInheritable Class RobustModbusRtuMaster
 
                     Dim transactionTimer As Stopwatch =
                         Stopwatch.StartNew()
+
+                    MarkRequestStarted()
+
+                    TraceBytes(
+                        "TX COMPACT",
+                        request)
 
                     _port.Write(
                         request,
@@ -461,6 +594,9 @@ Friend NotInheritable Class RobustModbusRtuMaster
 
                     transactionTimer.Stop()
 
+                    Dim decoded As TelemetryBatchResponse =
+                        DecodeCompactFrame(frame)
+
                     Dim rttMs As Integer =
                         CInt(
                             transactionTimer.ElapsedMilliseconds
@@ -475,9 +611,7 @@ Friend NotInheritable Class RobustModbusRtuMaster
                         rttMs
                     )
 
-                    MarkTransactionFinished()
-
-                    Return DecodeCompactFrame(frame)
+                    Return decoded
 
                 Catch ex As OperationCanceledException
 
@@ -485,11 +619,16 @@ Friend NotInheritable Class RobustModbusRtuMaster
 
                 Catch ex As Exception
 
+                    TraceMessage(
+                        "COMPACT ERROR " &
+                        ex.GetType().Name &
+                        ": " &
+                        ex.Message)
+
                     lastError = ex
 
                     RegisterAttemptFailure()
                     RegisterLinkCycleFailure()
-                    MarkTransactionFinished()
 
                     If attempt < MaxAttempts Then
 
@@ -501,6 +640,10 @@ Friend NotInheritable Class RobustModbusRtuMaster
                         )
 
                     End If
+
+                Finally
+
+                    MarkTransactionFinished()
 
                 End Try
 
@@ -560,6 +703,57 @@ Friend NotInheritable Class RobustModbusRtuMaster
 
     End Function
 
+    Public Function TryReadLiveCounter(
+        cancellationToken As CancellationToken,
+        ByRef liveCounter As UShort,
+        ByRef errorMessage As String
+    ) As Boolean
+
+        liveCounter = 0US
+        errorMessage = ""
+
+        Try
+
+            Dim values As UShort() =
+                ReadHoldingRegisters(
+                    MissionRegisters.LiveCounter,
+                    1US,
+                    cancellationToken)
+
+            If values Is Nothing OrElse
+               values.Length <> 1 Then
+
+                errorMessage =
+                    "Invalid live counter response."
+
+                RegisterTransactionFailure()
+
+                Return False
+
+            End If
+
+            liveCounter =
+                values(0)
+
+            Return True
+
+        Catch ex As OperationCanceledException
+
+            Throw
+
+        Catch ex As Exception
+
+            errorMessage =
+                ex.Message
+
+            RegisterTransactionFailure()
+
+            Return False
+
+        End Try
+
+    End Function
+
 
     Public Function ReadHoldingRegisters(
         startAddress As UShort,
@@ -603,7 +797,7 @@ Friend NotInheritable Class RobustModbusRtuMaster
 
                 Try
 
-                    If attempt = 1 Then
+                    If _connectionState <> LinkConnectionState.Connected Then
                         DrainInput(20)
                     End If
 
@@ -613,6 +807,12 @@ Friend NotInheritable Class RobustModbusRtuMaster
 
                     Dim transactionTimer As Stopwatch =
                         Stopwatch.StartNew()
+
+                    MarkRequestStarted()
+
+                    TraceBytes(
+                        "TX FC03",
+                        request)
 
                     _port.Write(
                         request,
@@ -662,11 +862,15 @@ Friend NotInheritable Class RobustModbusRtuMaster
                             transactionTimer.ElapsedMilliseconds
                         )
 
+                    RegisterSuccess(
+                        rttMs,
+                        attempt
+                    )
+
                     RegisterLinkCycleSuccess(
                         rttMs
                     )
 
-                    MarkTransactionFinished()
 
                     Return result
 
@@ -676,8 +880,13 @@ Friend NotInheritable Class RobustModbusRtuMaster
 
                 Catch ex As Exception
 
+                    TraceMessage(
+                        "FC03 ERROR " &
+                        ex.GetType().Name &
+                        ": " &
+                        ex.Message)
+
                     RegisterLinkCycleFailure()
-                    MarkTransactionFinished()
 
                     lastError = ex
 
@@ -691,6 +900,10 @@ Friend NotInheritable Class RobustModbusRtuMaster
                         )
 
                     End If
+
+                Finally
+
+                    MarkTransactionFinished()
 
                 End Try
 
@@ -770,7 +983,7 @@ Friend NotInheritable Class RobustModbusRtuMaster
 
                 Try
 
-                    If attempt = 1 Then
+                    If _connectionState <> LinkConnectionState.Connected Then
                         DrainInput(20)
                     End If
 
@@ -780,6 +993,12 @@ Friend NotInheritable Class RobustModbusRtuMaster
 
                     Dim transactionTimer As Stopwatch =
                         Stopwatch.StartNew()
+
+                    MarkRequestStarted()
+
+                    TraceBytes(
+                        "TX FC16",
+                        request)
 
                     _port.Write(
                         request,
@@ -811,11 +1030,15 @@ Friend NotInheritable Class RobustModbusRtuMaster
                             transactionTimer.ElapsedMilliseconds
                         )
 
+                    RegisterSuccess(
+                        rttMs,
+                        attempt
+                    )
+
                     RegisterLinkCycleSuccess(
                         rttMs
                     )
 
-                    MarkTransactionFinished()
 
                     Return
 
@@ -825,8 +1048,13 @@ Friend NotInheritable Class RobustModbusRtuMaster
 
                 Catch ex As Exception
 
+                    TraceMessage(
+                        "FC16 ERROR " &
+                        ex.GetType().Name &
+                        ": " &
+                        ex.Message)
+
                     RegisterLinkCycleFailure()
-                    MarkTransactionFinished()
 
                     lastError = ex
 
@@ -840,6 +1068,10 @@ Friend NotInheritable Class RobustModbusRtuMaster
                         )
 
                     End If
+
+                Finally
+
+                    MarkTransactionFinished()
 
                 End Try
 
@@ -861,6 +1093,45 @@ Friend NotInheritable Class RobustModbusRtuMaster
     ' Used by automatic telemetry ACK.
     ' A temporary LoRa loss must never terminate the SCADA poll task.
     ' ============================================================
+
+    ' ============================================================
+    ' TELEMETRY ACK COMPATIBILITY WRAPPER
+    '
+    ' ErmisMonitorForm calls this method directly.
+    ' It uses the SAME FC16 transaction scheduler as every other
+    ' Modbus write, so ACK cannot overlap another request.
+    ' ============================================================
+
+    Public Function TryAcknowledgeTelemetry(
+        sequence As UInteger,
+        cancellationToken As CancellationToken,
+        ByRef errorMessage As String
+    ) As Boolean
+
+        Dim high As UShort =
+            CUShort(
+                (sequence >> 16) And
+                &HFFFFUI
+            )
+
+        Dim low As UShort =
+            CUShort(
+                sequence And
+                &HFFFFUI
+            )
+
+        Return TryWriteMultipleRegisters(
+            AckSequenceRegister,
+            New UShort() {
+                high,
+                low
+            },
+            cancellationToken,
+            errorMessage
+        )
+
+    End Function
+
 
     Public Function TryWriteMultipleRegisters(
         startAddress As UShort,
@@ -1087,6 +1358,11 @@ Friend NotInheritable Class RobustModbusRtuMaster
 
         End While
 
+        TraceMessage(
+            "COMPACT FRAME TIMEOUT timeout=" &
+            timeoutMs.ToString() &
+            "ms")
+
         Throw New TimeoutException(
             "LoRa compact response timeout (" & timeoutMs.ToString() & " ms).")
 
@@ -1283,6 +1559,13 @@ Friend NotInheritable Class RobustModbusRtuMaster
 
         End While
 
+        TraceMessage(
+            "FIXED FRAME TIMEOUT function=0x" &
+            expectedFunction.ToString("X2") &
+            " timeout=" &
+            timeoutMs.ToString() &
+            "ms")
+
         Throw New TimeoutException("Modbus response timeout.")
 
     End Function
@@ -1298,47 +1581,147 @@ Friend NotInheritable Class RobustModbusRtuMaster
         Dim buffer(available - 1) As Byte
         Dim read As Integer = _port.Read(buffer, 0, buffer.Length)
 
+        If read > 0 Then
+            Dim chunk(read - 1) As Byte
+            Array.Copy(buffer, chunk, read)
+
+            TraceBytes(
+                "RX",
+                chunk)
+        End If
+
         For i As Integer = 0 To read - 1
             received.Add(buffer(i))
         Next
 
     End Sub
 
-    Private Sub RegisterSuccess(rttMs As Integer, attempt As Integer)
+    Private Sub TraceBytes(
+        label As String,
+        data As Byte())
+
+        If data Is Nothing Then
+            Return
+        End If
+
+        TraceMessage(
+            label &
+            " [" &
+            data.Length.ToString() &
+            "] " &
+            BitConverter.ToString(data).Replace("-"c, " "c))
+
+    End Sub
+
+    Private Sub TraceMessage(message As String)
+
+        SyncLock _traceSync
+            If _traceWriter Is Nothing Then
+                Return
+            End If
+
+            If DateTime.UtcNow > _traceUntilUtc Then
+                TraceLineUnsafe(
+                    "TRACE STOP " &
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") &
+                    " | 5 minute window complete")
+
+                StopTraceUnsafe()
+                Return
+            End If
+
+            TraceLineUnsafe(
+                DateTime.Now.ToString("HH:mm:ss.fff") &
+                " | " &
+                message)
+        End SyncLock
+
+    End Sub
+
+    Private Sub TraceLineUnsafe(message As String)
+
+        If _traceWriter Is Nothing Then
+            Return
+        End If
+
+        _traceWriter.WriteLine(message)
+
+    End Sub
+
+    Private Sub StopTraceUnsafe()
+
+        If _traceWriter Is Nothing Then
+            Return
+        End If
+
+        _traceWriter.Flush()
+        _traceWriter.Dispose()
+        _traceWriter = Nothing
+        _traceUntilUtc = DateTime.MinValue
+
+    End Sub
+
+    Private Sub RegisterSuccess(
+        rttMs As Integer,
+        attempt As Integer
+    )
 
         _lastRttMs = rttMs
         _successfulTransactions += 1
         _successStreak += 1
         _failureStreak = 0
+        _lastSuccessfulResponseUtc = DateTime.UtcNow
+
+        If _linkQualityPercent <= 0 Then
+            _linkQualityPercent = 100
+        Else
+            _linkQualityPercent =
+                Math.Min(
+                    100,
+                    _linkQualityPercent + 12
+                )
+        End If
 
         If _averageRttMs <= 0.0 Then
             _averageRttMs = CDbl(rttMs)
         Else
-            _averageRttMs = (_averageRttMs * 0.8) + (CDbl(rttMs) * 0.2)
+            _averageRttMs =
+                (_averageRttMs * 0.8R) +
+                (CDbl(rttMs) * 0.2R)
         End If
 
-        If attempt > 1 Then
-            _successStreak = Math.Min(_successStreak, 2)
+        ' Batch is allowed to grow only when the timing has already
+        ' become fast enough AND several consecutive responses are clean.
+        Dim targetBatch As Integer
+
+        If _transactionIntervalMs >= 1200 Then
+            targetBatch = 1
+        ElseIf _transactionIntervalMs >= 800 Then
+            targetBatch = 3
+        ElseIf _transactionIntervalMs >= 500 Then
+            targetBatch = 5
+        ElseIf _transactionIntervalMs >= 300 Then
+            targetBatch = 7
+        Else
+            targetBatch = 10
         End If
 
-        ' Recovery must be conservative after a weak-link period.
-        '
-        ' 1 -> 3 only after 12 clean transactions
-        ' 3 -> 5 after another 10
-        ' 5 -> 7 after another 10
-        ' 7 -> 10 after another 10
-        Dim requiredSuccesses As Integer =
-            If(_adaptiveBatch <= 1, 12, 10)
+        If _adaptiveBatch > targetBatch Then
+            _adaptiveBatch = targetBatch
+            _successStreak = 0
+            Return
+        End If
 
-        If _successStreak >= requiredSuccesses Then
+        If _adaptiveBatch < targetBatch AndAlso
+           _successStreak >= 5 Then
 
-            If _adaptiveBatch < 3 Then
+            If _adaptiveBatch < 3 AndAlso targetBatch >= 3 Then
                 _adaptiveBatch = 3
-            ElseIf _adaptiveBatch < 5 Then
+            ElseIf _adaptiveBatch < 5 AndAlso targetBatch >= 5 Then
                 _adaptiveBatch = 5
-            ElseIf _adaptiveBatch < 7 Then
+            ElseIf _adaptiveBatch < 7 AndAlso targetBatch >= 7 Then
                 _adaptiveBatch = 7
-            ElseIf _adaptiveBatch < 10 Then
+            ElseIf _adaptiveBatch < 10 AndAlso targetBatch >= 10 Then
                 _adaptiveBatch = 10
             End If
 
@@ -1348,30 +1731,15 @@ Friend NotInheritable Class RobustModbusRtuMaster
 
     End Sub
 
+
     Private Sub RegisterAttemptFailure()
 
         _failureStreak += 1
         _successStreak = 0
 
-        ' A weak LoRa period must not stay at a large batch.
-        '
-        ' First failure:
-        '   10 -> 5
-        '   7  -> 3
-        '   5  -> 3
-        '
-        ' Second consecutive failure:
-        '   immediately -> 1
-        '
-        ' This lets the link recover with the smallest possible frame.
         If _failureStreak >= 2 Then
-
             _adaptiveBatch = 1
-            Return
-
-        End If
-
-        If _adaptiveBatch >= 10 Then
+        ElseIf _adaptiveBatch >= 10 Then
             _adaptiveBatch = 5
         ElseIf _adaptiveBatch >= 7 Then
             _adaptiveBatch = 3
@@ -1383,27 +1751,44 @@ Friend NotInheritable Class RobustModbusRtuMaster
 
     End Sub
 
+
     Private Sub RegisterTransactionFailure()
 
         _failedTransactions += 1
         _failureStreak += 1
         _adaptiveBatch = 1
+        _linkQualityPercent =
+            Math.Max(
+                0,
+                _linkQualityPercent - (25 + _failureStreak * 5)
+            )
 
     End Sub
 
-    Private Function GetTimeoutMs(attempt As Integer) As Integer
+    Private Function GetTimeoutMs(
+        attempt As Integer
+    ) As Integer
 
-        If attempt <= 1 Then
-            Return 2500
+        If _connectionState = LinkConnectionState.Connecting OrElse
+           _connectionState = LinkConnectionState.Reconnecting Then
+
+            Return 2000
+
         End If
 
-        If attempt = 2 Then
-            Return 3500
-        End If
+        Dim dynamicTimeout As Integer =
+            Math.Max(
+                600,
+                _transactionIntervalMs * 2
+            )
 
-        Return 5000
+        Return Math.Min(
+            2000,
+            dynamicTimeout
+        )
 
     End Function
+
 
     Private Sub DrainInput(quietMs As Integer)
 
@@ -1600,6 +1985,8 @@ Friend NotInheritable Class RobustModbusRtuMaster
             If _port.IsOpen Then
                 _port.Close()
             End If
+
+            StopTrace()
 
             _port.Dispose()
 

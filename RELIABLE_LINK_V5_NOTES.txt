@@ -1,0 +1,33 @@
+ERMIS II Reliable Link V5
+=========================
+
+Implemented for LoRa/UART recovery after long RF outages:
+
+- 4-byte MAGIC: AA 55 C3 3C
+- Protocol version 5
+- Session ID on every reliable-link frame
+- Sequence/transaction ID on every request/response
+- Payload length validation
+- Outer Modbus CRC16 on every V5 frame
+- Stop-and-Wait ARQ (one outstanding transaction)
+- Fixed 2000 ms timeout on SCADA
+- 3 retries for telemetry/ACK
+- Hard SYNC creates a new session and invalidates delayed old packets
+- Parser scans byte-by-byte for MAGIC after corruption
+- Corrupt CRC/length cannot permanently lock the parser
+- Telemetry ACK is V5 framed and idempotent
+- Telemetry FIFO is NOT erased by SYNC/recovery
+- Raspberry RX->TX turnaround guard retained
+
+V5 frame:
+[AA 55 C3 3C][VER][TYPE][SESSION u16][SEQ u16][LEN u16][PAYLOAD][CRC16]
+
+Frame types:
+1 SYNC request
+2 SYNC ACK
+3 telemetry request
+4 telemetry response
+5 telemetry ACK
+6 telemetry ACK OK
+
+Raspberry CMake build tested successfully in this package source tree.

@@ -13,25 +13,35 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
 
-  <ItemGroup>
-    <Compile Include="ErmisFileRecorder.vb.vb" />
-    <Compile Include="MissionControlProtocol.vb" />
-    <Compile Include="MissionControlClient.vb" />
-    <Compile Include="LiveSpectrogramControl.vb" />
-    <Compile Include="ErmisMonitorForm.vb" />
-    <Compile Include="ErmisMonitorForm.Designer.vb">
-      <DependentUpon>ErmisMonitorForm.vb</DependentUpon>
-      <SubType>Code</SubType>
-    </Compile>
-    <Compile Include="RobustModbusRtuMaster.vb" />
-    <Compile Include="My Project\Application.Designer.vb">
-      <DesignTime>True</DesignTime>
-      <AutoGen>True</AutoGen>
-      <DependentUpon>Application.myapp</DependentUpon>
-    </Compile>
-    <Compile Include="My Project\ApplicationEvents.vb" />
-    <Compile Include="TelemetryModels.vb" />
-  </ItemGroup>
+	<ItemGroup>
+		<Compile Include="ErmisFileRecorder.vb.vb" />
+		<Compile Include="Form1.Designer.vb" />
+		<Compile Include="Form1.vb" />
+		<Compile Include="MissionControlProtocol.vb" />
+		<Compile Include="MissionControlClient.vb" />
+		<Compile Include="LiveSpectrogramControl.vb" />
+		<Compile Include="TelemetryTrendControl.vb" />
+
+		<Compile Include="ErmisMonitorForm.vb">
+			<SubType>Form</SubType>
+		</Compile>
+
+		<Compile Include="ErmisMonitorForm.Designer.vb">
+			<DependentUpon>ErmisMonitorForm.vb</DependentUpon>
+			<SubType>Code</SubType>
+		</Compile>
+
+		<Compile Include="RobustModbusRtuMaster.vb" />
+
+		<Compile Include="My Project\Application.Designer.vb">
+			<DesignTime>True</DesignTime>
+			<AutoGen>True</AutoGen>
+			<DependentUpon>Application.myapp</DependentUpon>
+		</Compile>
+
+		<Compile Include="My Project\ApplicationEvents.vb" />
+		<Compile Include="TelemetryModels.vb" />
+	</ItemGroup>
 
   <ItemGroup>
     <Import Include="System.Data" />
@@ -40,6 +50,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="MQTTnet" Version="4.3.7.1207" />
     <PackageReference Include="System.IO.Ports" Version="10.0.10" />
   </ItemGroup>
 
