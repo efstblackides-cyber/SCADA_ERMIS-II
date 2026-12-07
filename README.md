@@ -1,6 +1,8 @@
-# ERMIS II Ground SCADA
+# ERMIS II Ground SCADA · EuRoC 2026
 
-Το **ERMIS II Ground SCADA** είναι εφαρμογή Windows για τηλεμετρία, διάγνωση ζεύξης και χειρισμό του ERMIS II από τον επίγειο σταθμό. Το αποθετήριο περιέχει την εφαρμογή εδάφους. Για επικοινωνία με πραγματικό εξοπλισμό χρειάζεται συμβατό λογισμικό στο Raspberry Pi.
+**ERMIS II Ground SCADA** is the Windows ground station for the **ERMIS II payload** developed for the **European Rocketry Challenge (EuRoC) 2026**. The team uses it to monitor environmental measurements, sound and vibration data from the payload, check the telemetry link and send commands from the ground.
+
+Το **ERMIS II** είναι το ωφέλιμο φορτίο (payload) που αναπτύχθηκε για τον διαγωνισμό **EuRoC 2026**. Από τον επίγειο σταθμό, η ομάδα παρακολουθεί τις περιβαλλοντικές μετρήσεις και τα δεδομένα ήχου και δονήσεων, ελέγχει τη σύνδεση και στέλνει εντολές στο payload. Το αποθετήριο περιέχει την εφαρμογή εδάφους για Windows. Για επικοινωνία με τον εξοπλισμό χρειάζεται συμβατό λογισμικό στο Raspberry Pi.
 
 ## Αρχιτεκτονική επικοινωνίας
 
