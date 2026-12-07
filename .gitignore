@@ -364,3 +364,7 @@ FodyWeavers.xsd
 # ERMIS telemetry recordings and Modbus traces
 ERMIS_Data/
 ModbusTrace/
+
+# Local ESP32 sources
+/ERMIS_ESP32_P4_NORMAL_SPECTROGRAM.cpp
+/SCADA_Serial_GPS_ProtocolV2_Patch.h
